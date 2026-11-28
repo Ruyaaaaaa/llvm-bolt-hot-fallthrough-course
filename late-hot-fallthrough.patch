@@ -1,0 +1,125 @@
+diff --git a/bolt/lib/Passes/BinaryPasses.cpp b/bolt/lib/Passes/BinaryPasses.cpp
+--- a/bolt/lib/Passes/BinaryPasses.cpp
++++ b/bolt/lib/Passes/BinaryPasses.cpp
+@@ -20,6 +20,7 @@
+ #include "bolt/Utils/CommandLineOpts.h"
+ #include "llvm/ADT/STLExtras.h"
+ #include "llvm/Support/CommandLine.h"
++#include <algorithm>
+ #include <atomic>
+ #include <cmath>
+ #include <mutex>
+@@ -179,6 +180,11 @@
+     cl::desc("print top <uint> functions with suboptimal code layout on input"),
+     cl::init(0), cl::Hidden, cl::cat(BoltOptCategory));
+ 
++static cl::opt<bool> LateHotFallthrough(
++    "late-hot-fallthrough",
++    cl::desc("place a nearby hot successor next to its conditional block"),
++    cl::init(false), cl::cat(BoltOptCategory));
++
+ static cl::opt<bool>
+     ReportStaleFuncs("report-stale",
+                      cl::desc("print the list of functions with stale profile"),
+@@ -551,7 +557,92 @@
+   return BF.getLayout().update(NewLayout);
+ }
+ 
++// Make at most one local move after layout and CFG transformations. Keep every
++// existing fall-through opportunity, including edges that were cold in profile.
++static void placeLateHotFallthrough(BinaryFunction &BF) {
++  BinaryContext &BC = BF.getBinaryContext();
++  FunctionLayout &Layout = BF.getLayout();
++  constexpr size_t MaxBlocks = 64;
++  constexpr size_t MaxBlockDistance = 4;
++  constexpr uint64_t MaxMovedBytes = 64;
++  constexpr uint64_t MaxSpanBytes = 256;
++  constexpr uint64_t MinHotCount = 1024;
++  constexpr uint64_t MinBias = 8;
++
++  if (!BC.isELF() || BC.TheTriple->getArch() != Triple::x86_64 ||
++      !BC.HasRelocations || !BF.hasValidProfile() ||
++      !(BF.getProfileFlags() & BinaryFunction::PF_BRANCH) || BF.isSplit() ||
++      BF.hasUnknownControlFlow() || BF.hasEHRanges() || BF.hasJumpTables() ||
++      Layout.block_size() < 4 || Layout.block_size() > MaxBlocks)
++    return;
++
++  BinaryFunction::BasicBlockOrderType Order(Layout.block_begin(),
++                                           Layout.block_end());
++  if (llvm::count_if(Order, [](const BinaryBasicBlock *BB) {
++        return BB->isEntryPoint();
++      }) != 1)
++    return;
++
++  for (size_t I = 0; I + 1 < Order.size(); ++I) {
++    BinaryBasicBlock *BB = Order[I];
++    BinaryBasicBlock *Next = Order[I + 1];
++    if (BB->succ_size() != 2 || BB->isSuccessor(Next))
++      continue;
++    BinaryBasicBlock *Hot = BB->getConditionalSuccessor(false);
++    BinaryBasicBlock *Cold = BB->getConditionalSuccessor(true);
++    if (Hot == Cold)
++      continue;
++    uint64_t HotCount = BB->getBranchInfo(*Hot).Count;
++    uint64_t ColdCount = BB->getBranchInfo(*Cold).Count;
++    if (HotCount == BinaryBasicBlock::COUNT_NO_PROFILE ||
++        ColdCount == BinaryBasicBlock::COUNT_NO_PROFILE)
++      continue;
++    if (HotCount < ColdCount) {
++      std::swap(Hot, Cold);
++      std::swap(HotCount, ColdCount);
++    }
++    if (ColdCount == 0 || HotCount < MinHotCount || HotCount / MinBias < ColdCount ||
++        Hot == BB || Hot->isEntryPoint() || Hot->succ_size() != 1)
++      continue;
++
++    const size_t J = llvm::find(Order, Hot) - Order.begin();
++    const size_t Below = std::min(I, J);
++    const size_t Above = std::max(I, J);
++    if (J == 0 || J == Order.size() || Above - Below > MaxBlockDistance ||
++        Order[J - 1]->isSuccessor(Hot) ||
++        (J + 1 < Order.size() && Hot->isSuccessor(Order[J + 1])))
++      continue;
++
++    const MCSymbol *TakenLabel = nullptr, *NotTakenLabel = nullptr;
++    MCInst *Cond = nullptr, *Uncond = nullptr;
++    if (!BB->analyzeBranch(TakenLabel, NotTakenLabel, Cond, Uncond) || !Cond ||
++        BC.MIB->isDynamicBranch(*Cond) || !BC.MIB->isReversibleBranch(*Cond))
++      continue;
++
++    if (Hot->estimateSize() > MaxMovedBytes)
++      continue;
++    uint64_t Span = 0;
++    for (size_t K = Below; K <= Above; ++K)
++      Span += Order[K]->estimateSize();
++    if (Span > MaxSpanBytes)
++      continue;
++
++    auto Insert = Order.begin() + I + 1;
++    auto Block = Order.begin() + J;
++    if (J < I)
++      std::rotate(Block, Block + 1, Insert);
++    else
++      std::rotate(Insert, Block, Block + 1);
++    Layout.update(Order);
++    if (opts::Verbosity)
++      BC.outs() << "BOLT-INFO: late hot fallthrough in " << BF << " at "
++                << BB->getName() << ": hot edge count " << HotCount << '\n';
++    return;
++  }
++}
++
+ Error FixupBranches::runOnFunctions(BinaryContext &BC) {
++  const bool TryLateHotFallthrough = opts::LateHotFallthrough && !opts::Instrument;
+   const bool ShouldRunRegisterAnalysis =
+       opts::FixBranchesWithLiveness &&
+       llvm::any_of(BC.getBinaryFunctions(), [&](auto &It) {
+@@ -567,6 +658,8 @@
+     BinaryFunction &BF = It.second;
+     if (!BC.shouldEmit(BF) || !BF.isSimple())
+       continue;
++    if (TryLateHotFallthrough)
++      placeLateHotFallthrough(BF);
+ 
+     if (!RA || !needsBranchLiveness(BF)) {
+       BF.fixBranches();
